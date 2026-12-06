@@ -1,5 +1,8 @@
 import os
+import re
+import json
 import logging
+
 import requests
 from flask import Flask, request, jsonify
 
@@ -22,8 +25,10 @@ def register_webhook():
         return
     try:
         r = requests.post(
-            API_URL + "/webhooks?access_token=" + MAX_TOKEN,
-            json={"url": RENDER_EXTERNAL_URL + "/webhook"},
+            API_URL + "/subscriptions",
+            params={"access_token": MAX_TOKEN},
+            json={"url": RENDER_EXTERNAL_URL + "/webhook",
+                  "update_types": ["message_created"]},
             timeout=15,
         )
         log.info("Webhook register: %s %s", r.status_code, r.text[:300])
@@ -31,86 +36,108 @@ def register_webhook():
         log.error("Webhook register error: %s", e)
 
 
+def clean_article(text):
+    return re.sub(r"[\s\-_.]", "", text).upper()
+
+
 def get_offers(article):
-    """Спрашивает цены у сайта motorhand.ru, сайт - у Автопитера."""
-    headers = {"X-MH-Token": MHBOT_TOKEN} if MHBOT_TOKEN else {}
     try:
-        r = requests.get(MHBOT_URL, params={"article": article}, headers=headers, timeout=25)
-        if r.status_code != 200:
-            log.error("MH API %s: %s", r.status_code, r.text[:300])
-            return None
+        r = requests.get(
+            MHBOT_URL,
+            params={"article": article, "token": MHBOT_TOKEN},
+            timeout=25,
+        )
         data = r.json()
-        if not data.get("ok"):
-            log.error("MH API ответ без ok: %s", str(data)[:300])
-            return None
-        return data.get("offers") or []
     except Exception as e:
-        log.error("MH API error: %s", e)
+        log.error("MHBOT request error: %s", e)
         return None
+    if not data.get("ok"):
+        return None
+    offers = data.get("offers") or []
+    return offers
 
 
-def format_offers(article, offers):
+def fmt_offers(offers):
     if not offers:
-        return "По артикулу " + article + " ничего не нашлось."
-    lines = ["Нашёл предложения по " + article + ":"]
-    for o in offers[:8]:
-        brand = o.get("brand") or ""
-        name = o.get("name") or "Запчасть"
+        return "По этому артикулу предложений сейчас нет."
+    try:
+        offers = sorted(offers, key=lambda o: (float(o.get("price") or 0)))
+    except Exception:
+        pass
+    lines = ["Нашёл предложений: %d. Самые выгодные:" % len(offers)]
+    for o in offers[:10]:
+        brand = str(o.get("brand") or "").strip()
+        num = str(o.get("number") or "").strip()
+        name = str(o.get("name") or "").strip()
         price = o.get("price")
-        price_s = (str(price) + " руб.") if price is not None else "цена по запросу"
-        days = o.get("days")
         stock = o.get("stock")
+        days = o.get("days")
+        wh = str(o.get("warehouse") or "").strip()
+        row = "%s %s %s - %s руб." % (brand, num, name, price)
         extra = []
-        if stock is not None:
-            extra.append("наличие: " + str(stock))
-        if days is not None:
-            extra.append("срок: " + str(days))
-        tail = (" (" + ", ".join(extra) + ")") if extra else ""
-        lines.append("- [" + brand + "] " + name + " - " + price_s + tail)
+        if stock:
+            extra.append("наличие: %s" % stock)
+        if days:
+            extra.append("срок: %s дн." % days)
+        if wh:
+            extra.append(wh)
+        if extra:
+            row += " (" + ", ".join(extra) + ")"
+        lines.append(row)
     return "\n".join(lines)
+
+
+def handle_text(text):
+    t = (text or "").strip()
+    low = t.lower()
+    if low in ("привет", "hello", "hi", "start", "/start", "начать"):
+        return ("Привет! Я бот MotorHand. Пришли артикул запчасти - "
+                "покажу цены и наличие с motorhand.ru.")
+    art = clean_article(t)
+    if not art:
+        return "Пришли артикул запчасти, например: OC597"
+    offers = get_offers(art)
+    if offers is None:
+        return "Сервис цен сейчас недоступен, попробуй позже."
+    return fmt_offers(offers)
 
 
 def send_message(chat_id, text):
     try:
         r = requests.post(
-            API_URL + "/messages?access_token=" + MAX_TOKEN,
-            json={"chat_id": chat_id, "text": text},
+            API_URL + "/messages",
+            params={"access_token": MAX_TOKEN, "chat_id": chat_id},
+            json={"text": text},
             timeout=15,
         )
-        log.info("Send: %s %s", r.status_code, r.text[:200])
+        log.info("Send message: %s %s", r.status_code, r.text[:200])
     except Exception as e:
-        log.error("Send error: %s", e)
+        log.error("Send message error: %s", e)
+
+
+@app.route("/", methods=["GET"])
+def index():
+    return "MotorHand MAX bot is running"
 
 
 @app.route("/webhook", methods=["POST"])
 def webhook():
+    data = request.get_json(silent=True) or {}
+    log.info("Update: %s", json.dumps(data, ensure_ascii=False)[:500])
     try:
-        data = request.get_json(force=True, silent=True) or {}
         msg = (data.get("message") or {})
-        chat = (msg.get("chat") or {})
-        chat_id = chat.get("id")
-        text = (msg.get("text") or "").strip()
+        chat = (msg.get("recipient") or msg.get("chat") or {})
+        chat_id = chat.get("chat_id") or chat.get("id")
+        body = msg.get("body") or {}
+        text = body.get("text")
         if chat_id and text:
-            log.info("Incoming: %s", text[:100])
-            if text.lower() in ("привет", "/start", "start"):
-                send_message(chat_id, "Привет! Я бот MotorHand. Отправь артикул запчасти - покажу цены и наличие.")
-            else:
-                offers = get_offers(text)
-                if offers is None:
-                    send_message(chat_id, "Ошибка при запросе к каталогу. Попробуйте позже.")
-                else:
-                    send_message(chat_id, format_offers(text, offers))
+            reply = handle_text(text)
+            send_message(chat_id, reply)
     except Exception as e:
-        log.error("Webhook error: %s", e)
+        log.error("Webhook handler error: %s", e)
     return jsonify({"ok": True})
-
-
-@app.route("/")
-def index():
-    return "MotorHand MAX bot is running", 200
 
 
 if __name__ == "__main__":
     register_webhook()
-    port = int(os.environ.get("PORT", 8080))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=8080)
